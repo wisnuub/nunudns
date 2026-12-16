@@ -6,6 +6,7 @@ mod install;
 mod providers;
 mod proxy;
 mod sysdns;
+mod tray;
 mod ui;
 mod worker;
 
@@ -25,24 +26,34 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    let minimized = args.iter().any(|a| a == "--minimized");
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("NunuDNS")
-            .with_inner_size([460.0, 740.0])
-            .with_min_inner_size([400.0, 620.0])
-            .with_icon(icon()),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "NunuDNS",
-        options,
-        Box::new(move |cc| {
-            if minimized {
-                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    let quit = args.iter().any(|a| a == "--quit");
+    let signals = match tray::claim_instance() {
+        tray::Instance::First(signals) => signals,
+        tray::Instance::AlreadyRunning => {
+            // Opening NunuDNS again just brings the running copy forward.
+            if quit {
+                tray::signal_quit();
+            } else {
+                tray::signal_show();
             }
-            Ok(Box::new(ui::NunuApp::new(cc)))
-        }),
-    )
+            return Ok(());
+        }
+    };
+    if quit {
+        return Ok(());
+    }
+    // `--minimized` (used by "Start with Windows") starts straight into the tray.
+    let in_tray = args.iter().any(|a| a == "--minimized");
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("NunuDNS")
+        .with_inner_size([460.0, 740.0])
+        .with_min_inner_size([400.0, 620.0])
+        .with_icon(icon());
+    if in_tray {
+        // eframe shows every window after its first frame; keep that one frame off-screen.
+        viewport = viewport.with_position([-32000.0, -32000.0]);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native("NunuDNS", options, Box::new(move |cc| Ok(Box::new(ui::NunuApp::new(cc, signals, in_tray)))))
 }

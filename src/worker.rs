@@ -2,9 +2,10 @@
 //! so the UI never blocks and two clicks can never race each other.
 
 use crate::providers::PROVIDERS;
-use eframe::egui;
 use crate::proxy::{self, Mode, ProxyHandle, Shared};
 use crate::sysdns;
+use crate::tray::{self, TrayStatus};
+use eframe::egui;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -15,7 +16,8 @@ pub enum Cmd {
     ProbeAll(Mode),
     FlushCache,
     ResetWindowsDns,
-    Quit,
+    /// Restore Windows DNS, stop the proxy, then acknowledge.
+    Quit(Option<Sender<()>>),
 }
 
 pub enum Event {
@@ -33,18 +35,20 @@ struct Worker {
     events: Sender<Event>,
     repaint: egui::Context,
     shared: Arc<Shared>,
+    tray: Arc<TrayStatus>,
     proxy: Option<ProxyHandle>,
     system_dns: bool,
     current: (usize, Mode),
 }
 
-pub fn spawn(shared: Arc<Shared>, repaint: egui::Context) -> (Sender<Cmd>, Receiver<Event>, JoinHandle<()>) {
+pub fn spawn(shared: Arc<Shared>, tray: Arc<TrayStatus>, repaint: egui::Context) -> (Sender<Cmd>, Receiver<Event>, JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = channel();
     let (ev_tx, ev_rx) = channel();
+    tray.set(tray::OFF, "Not protected");
     let handle = std::thread::Builder::new()
         .name("nunudns-worker".into())
         .spawn(move || {
-            let mut w = Worker { events: ev_tx, repaint, shared, proxy: None, system_dns: false, current: (0, Mode::Doh) };
+            let mut w = Worker { events: ev_tx, repaint, shared, tray, proxy: None, system_dns: false, current: (0, Mode::Doh) };
             w.recover();
             w.run(cmd_rx);
         })
@@ -54,6 +58,13 @@ pub fn spawn(shared: Arc<Shared>, repaint: egui::Context) -> (Sender<Cmd>, Recei
 
 impl Worker {
     fn emit(&self, e: Event) {
+        match &e {
+            Event::Busy(s) => self.tray.set(tray::BUSY, s.clone()),
+            Event::Connected { provider, system_dns: true, .. } => self.tray.set(tray::ON, format!("Protected by {}", PROVIDERS[*provider].name)),
+            Event::Connected { .. } => self.tray.set(tray::ON, "Proxy running, Windows DNS unchanged"),
+            Event::Disconnected => self.tray.set(tray::OFF, "Not protected"),
+            _ => {}
+        }
         let _ = self.events.send(e);
         self.repaint.request_repaint();
     }
@@ -81,12 +92,15 @@ impl Worker {
                     self.emit(Event::Notice("DNS cache cleared.".into()));
                 }
                 Cmd::ResetWindowsDns => self.reset_windows_dns(),
-                Cmd::Quit => {
+                Cmd::Quit(ack) => {
                     if self.system_dns {
                         let _ = sysdns::restore(); // on failure the backup stays for next launch
                     }
                     if let Some(p) = self.proxy.take() {
                         p.stop();
+                    }
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
                     }
                     break;
                 }

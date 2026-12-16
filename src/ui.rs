@@ -3,7 +3,9 @@ use crate::install;
 use crate::providers::{self, PROVIDERS};
 use crate::proxy::{Mode, Outcome, Shared};
 use crate::sysdns;
+use crate::tray::{self, Signals, TrayStatus};
 use crate::worker::{self, Cmd, Event};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Layout, Margin, RichText, Sense, Stroke, Vec2};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
@@ -57,6 +59,9 @@ pub struct NunuApp {
     probes: Vec<Probe>,
     admin: bool,
     autostart: bool,
+    hwnd: isize,
+    /// Start-in-tray: hide the (off-screen) window the first time eframe shows it.
+    hide_once_shown: bool,
 }
 
 fn bold() -> FontFamily {
@@ -151,11 +156,26 @@ fn cell(ui: &mut egui::Ui, width: f32, align: Align, add: impl FnOnce(&mut egui:
 }
 
 impl NunuApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, signals: Signals, start_in_tray: bool) -> Self {
         setup_style(&cc.egui_ctx);
         let cfg = Config::load();
         let shared = Arc::new(Shared::default());
-        let (cmds, events, worker) = worker::spawn(shared.clone(), cc.egui_ctx.clone());
+        let tray_status = Arc::new(TrayStatus::default());
+        let (cmds, events, worker) = worker::spawn(shared.clone(), tray_status.clone(), cc.egui_ctx.clone());
+
+        let hwnd = cc
+            .window_handle()
+            .ok()
+            .and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        if hwnd != 0 {
+            tray::hook_session_end(hwnd);
+            tray::spawn(signals, tray_status, cmds.clone(), hwnd, cc.egui_ctx.clone());
+        }
+
         let mut app = Self {
             selected: providers::index_of(&cfg.provider),
             cfg,
@@ -169,6 +189,8 @@ impl NunuApp {
             probes: vec![Probe::Untested; PROVIDERS.len()],
             admin: sysdns::is_admin(),
             autostart: install::autostart_enabled(),
+            hwnd,
+            hide_once_shown: start_in_tray && hwnd != 0,
         };
         if app.cfg.connect_on_launch {
             app.connect();
@@ -477,7 +499,7 @@ impl NunuApp {
                     Err(e) => self.notice = Some((format!("Could not change startup setting: {e}"), true)),
                 }
             }
-            ui.label(RichText::new("Starts minimized at sign-in, with administrator rights and no UAC prompt.").size(12.0).color(DIM));
+            ui.label(RichText::new("Starts in the system tray at sign-in, with administrator rights and no UAC prompt.").size(12.0).color(DIM));
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -493,6 +515,20 @@ impl NunuApp {
                     }
                 }
             });
+        });
+
+        ui.add_space(14.0);
+        section_title(ui, "SYSTEM TRAY");
+        card(ui, |ui| {
+            ui.label(
+                RichText::new("Closing this window keeps NunuDNS running in the system tray. Click the tray icon to open it again, or right-click it to connect, disconnect or quit.")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+            if ui.add(egui::Button::new("Quit NunuDNS").corner_radius(8)).on_hover_text("Restores Windows DNS and exits").clicked() {
+                tray::signal_quit();
+            }
         });
 
         ui.add_space(14.0);
@@ -536,6 +572,22 @@ impl eframe::App for NunuApp {
         while let Ok(ev) = self.events.try_recv() {
             self.handle(ev);
         }
+        // The close button sends NunuDNS to the tray; quitting happens from the tray menu.
+        if self.hwnd != 0 && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        // eframe always shows the window once the first frame is painted, so a start-in-tray
+        // window is created off-screen and hidden as soon as Windows reports it visible.
+        // Opening it from the tray brings it back on-screen (tray::show_window).
+        if self.hide_once_shown {
+            if tray::is_visible(self.hwnd) {
+                self.hide_once_shown = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                ctx.request_repaint();
+            }
+        }
         match self.status {
             Status::On { .. } => ctx.request_repaint_after(Duration::from_millis(500)),
             Status::Busy(_) => ctx.request_repaint_after(Duration::from_millis(33)),
@@ -560,7 +612,7 @@ impl eframe::App for NunuApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.send(Cmd::Quit);
+        self.send(Cmd::Quit(None));
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

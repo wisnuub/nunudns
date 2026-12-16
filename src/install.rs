@@ -50,6 +50,29 @@ pub fn uninstall_start_menu() {
     let _ = std::fs::remove_file(shortcut_path());
 }
 
+/// Windows 11 puts new tray icons in the hidden overflow. Pin ours to the taskbar once per
+/// exe location; after that the user's own choice in Windows Settings is left alone.
+pub fn pin_tray_icon_once() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let marker = crate::config::data_dir().join("tray-pinned.txt");
+    let done = std::fs::read_to_string(&marker).unwrap_or_default();
+    let key = exe.display().to_string().to_lowercase();
+    if done.lines().any(|l| l == key) {
+        return;
+    }
+    let script = format!(
+        r#"$exe = {exe}; $hit = $false
+Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction SilentlyContinue | ForEach-Object {{
+  if ((Get-ItemProperty $_.PSPath).ExecutablePath -eq $exe) {{ Set-ItemProperty $_.PSPath -Name IsPromoted -Value 1 -Type DWord; $hit = $true }}
+}}
+if ($hit) {{ 'pinned' }}"#,
+        exe = ps_quote(&exe)
+    );
+    if powershell(&script).is_ok_and(|out| out == "pinned") {
+        let _ = std::fs::write(&marker, format!("{done}{key}\n"));
+    }
+}
+
 fn schtasks(args: &[&str]) -> Result<(), String> {
     let out = Command::new("schtasks").args(args).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
     if out.status.success() {
