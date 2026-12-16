@@ -18,7 +18,9 @@ impl Default for Config {
 
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("NunuDNS");
+    // Debug builds keep their own settings and DNS backup, so running one next to the
+    // installed app can never "recover" (undo) the installed app's Windows DNS changes.
+    let dir = base.join(if cfg!(debug_assertions) { "NunuDNS-dev" } else { "NunuDNS" });
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

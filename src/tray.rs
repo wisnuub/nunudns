@@ -27,8 +27,10 @@ pub const OFF: u8 = 0;
 pub const BUSY: u8 = 1;
 pub const ON: u8 = 2;
 
-const SHOW_EVENT: &str = r"Local\NunuDNS.Show";
-const QUIT_EVENT: &str = r"Local\NunuDNS.Quit";
+// Debug builds use their own names so they can run next to the installed app.
+const SHOW_EVENT: &str = if cfg!(debug_assertions) { r"Local\NunuDNS.Dev.Show" } else { r"Local\NunuDNS.Show" };
+const QUIT_EVENT: &str = if cfg!(debug_assertions) { r"Local\NunuDNS.Dev.Quit" } else { r"Local\NunuDNS.Quit" };
+const INSTANCE_MUTEX: &str = if cfg!(debug_assertions) { r"Local\NunuDNS.Dev.Instance" } else { r"Local\NunuDNS.Instance" };
 
 #[derive(Default)]
 pub struct TrayStatus {
@@ -60,7 +62,7 @@ pub enum Instance {
 
 pub fn claim_instance() -> Instance {
     unsafe {
-        let mutex = CreateMutexW(std::ptr::null(), 0, wide(r"Local\NunuDNS.Instance").as_ptr());
+        let mutex = CreateMutexW(std::ptr::null(), 0, wide(INSTANCE_MUTEX).as_ptr());
         let err = GetLastError();
         if err == ERROR_ALREADY_EXISTS || (mutex.is_null() && err == ERROR_ACCESS_DENIED) {
             return Instance::AlreadyRunning;

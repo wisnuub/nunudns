@@ -13,13 +13,17 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Mode {
     Doh,
+    DnsCrypt,
     Plain,
 }
 
 impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Doh, Mode::DnsCrypt, Mode::Plain];
+
     pub fn label(self) -> &'static str {
         match self {
             Mode::Doh => "DNS-over-HTTPS",
+            Mode::DnsCrypt => "DNSCrypt",
             Mode::Plain => "Plain DNS",
         }
     }
@@ -29,6 +33,7 @@ impl Mode {
 
 pub enum Upstream {
     Doh { client: reqwest::Client, url: String },
+    DnsCrypt(crate::dnscrypt::Client),
     Plain { servers: Vec<SocketAddr> },
 }
 
@@ -49,6 +54,8 @@ fn host_of(url: &str) -> Option<&str> {
 pub fn build_upstream(p: &Provider, mode: Mode) -> Result<Upstream, String> {
     match mode {
         Mode::Plain => Ok(Upstream::Plain { servers: provider_addrs(p, 53) }),
+        Mode::DnsCrypt if p.dnscrypt.is_empty() => Err(format!("{} doesn't offer DNSCrypt", p.name)),
+        Mode::DnsCrypt => Ok(Upstream::DnsCrypt(crate::dnscrypt::Client::new(p.dnscrypt)?)),
         Mode::Doh => {
             let host = host_of(p.doh).ok_or("invalid DoH URL")?;
             let client = reqwest::Client::builder()
@@ -96,6 +103,7 @@ impl Upstream {
                 }
                 Ok(body.to_vec())
             }
+            Upstream::DnsCrypt(client) => client.resolve(query).await,
             Upstream::Plain { servers } => {
                 let mut last = String::from("no servers");
                 for &server in servers {
@@ -131,26 +139,34 @@ fn random_id() -> u16 {
         .unwrap_or(0x5A5A)
 }
 
-async fn udp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+/// Sends a UDP packet and returns the first reply `accept` recognises. The packet is sent
+/// again if nothing arrives within 600 ms, since a single lost datagram is common.
+pub(crate) async fn udp_request(server: SocketAddr, pkt: &[u8], accept: impl Fn(&[u8]) -> bool) -> Result<Vec<u8>, String> {
     let bind: SocketAddr = if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
     let sock = UdpSocket::bind(bind).await.map_err(|e| e.to_string())?;
-    sock.send_to(query, server).await.map_err(|e| e.to_string())?;
-    let want = dnsmsg::id(query);
+    sock.send_to(pkt, server).await.map_err(|e| e.to_string())?;
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(2);
+    let mut resend_at = Some(start + Duration::from_millis(600));
     let mut buf = vec![0u8; 65535];
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Ok((n, from)) = sock.recv_from(&mut buf).await {
-                if from == server && n >= 12 && dnsmsg::id(&buf[..n]) == want {
-                    return buf[..n].to_vec();
-                }
+    loop {
+        match tokio::time::timeout_at(resend_at.unwrap_or(deadline), sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) if from == server && accept(&buf[..n]) => return Ok(buf[..n].to_vec()),
+            Ok(_) => {}
+            Err(_) if resend_at.take().is_some() => {
+                let _ = sock.send_to(pkt, server).await;
             }
+            Err(_) => return Err("timed out".into()),
         }
-    })
-    .await
-    .map_err(|_| "timed out".to_string())
+    }
 }
 
-async fn tcp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) async fn udp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+    let want = dnsmsg::id(query);
+    udp_request(server, query, |r| r.len() >= 12 && dnsmsg::id(r) == want).await
+}
+
+pub(crate) async fn tcp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
     tokio::time::timeout(Duration::from_secs(4), async {
         let mut s = TcpStream::connect(server).await.map_err(|e| e.to_string())?;
         let mut out = (query.len() as u16).to_be_bytes().to_vec();
@@ -471,7 +487,7 @@ mod tests {
     fn every_provider_answers() {
         let mut failures = Vec::new();
         for p in PROVIDERS {
-            for mode in [Mode::Doh, Mode::Plain] {
+            for mode in Mode::ALL.into_iter().filter(|&m| p.supports(m)) {
                 match probe(p, mode) {
                     Ok(ms) => println!("{:<18} {:<15} {ms} ms", p.name, mode.label()),
                     Err(e) => failures.push(format!("{} {}: {e}", p.name, mode.label())),
@@ -484,18 +500,20 @@ mod tests {
     #[test]
     #[ignore = "network"]
     fn local_proxy_udp_tcp_and_cache() {
-        let shared = Arc::new(Shared::default());
-        let port = 15353;
-        let h = start(build_upstream(&PROVIDERS[0], Mode::Doh).unwrap(), shared.clone(), port).unwrap();
-        h.check_current().unwrap();
-        query_local(port).unwrap();
-        query_local(port).unwrap();
-        assert!(shared.stats.cached.load(Relaxed) >= 1, "second lookup should hit the cache");
+        for mode in [Mode::Doh, Mode::DnsCrypt] {
+            let shared = Arc::new(Shared::default());
+            let port = 15353;
+            let h = start(build_upstream(&PROVIDERS[0], mode).unwrap(), shared.clone(), port).unwrap();
+            h.check_current().unwrap();
+            query_local(port).unwrap();
+            query_local(port).unwrap();
+            assert!(shared.stats.cached.load(Relaxed) >= 1, "{mode:?}: second lookup should hit the cache");
 
-        let q = dnsmsg::build_query(77, "wikipedia.org", 28);
-        let resp = h.rt.block_on(tcp_exchange(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), &q)).unwrap();
-        assert_eq!(dnsmsg::id(&resp), 77);
-        assert_eq!(dnsmsg::rcode(&resp), 0);
-        h.stop();
+            let q = dnsmsg::build_query(77, "wikipedia.org", 28);
+            let resp = h.rt.block_on(tcp_exchange(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), &q)).unwrap();
+            assert_eq!(dnsmsg::id(&resp), 77);
+            assert_eq!(dnsmsg::rcode(&resp), 0);
+            h.stop();
+        }
     }
 }

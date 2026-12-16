@@ -1,6 +1,7 @@
 //! Minimal DNS wire-format helpers: just enough to cache, age TTLs and build probes.
 
 pub const TYPE_A: u16 = 1;
+pub const TYPE_TXT: u16 = 16;
 const TYPE_OPT: u16 = 41;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -21,6 +22,8 @@ struct Rr {
     rtype: u16,
     class: u16,
     ttl_pos: usize,
+    rdata_pos: usize,
+    rdlen: usize,
 }
 
 fn u16_at(pkt: &[u8], pos: usize) -> Option<u16> {
@@ -109,7 +112,7 @@ fn walk(pkt: &[u8]) -> Option<Vec<(Section, Rr)>> {
             if rdata_pos + rdlen > pkt.len() {
                 return None;
             }
-            out.push((section, Rr { rtype, class, ttl_pos: p + 4 }));
+            out.push((section, Rr { rtype, class, ttl_pos: p + 4, rdata_pos, rdlen }));
             pos = rdata_pos + rdlen;
         }
     }
@@ -152,6 +155,25 @@ pub fn age_ttls(resp: &mut [u8], elapsed: u32) {
         let ttl = u32_at(resp, r.ttl_pos).saturating_sub(elapsed);
         resp[r.ttl_pos..r.ttl_pos + 4].copy_from_slice(&ttl.to_be_bytes());
     }
+}
+
+/// TXT answers, each record's character-strings joined into one byte string.
+pub fn txt_records(resp: &[u8]) -> Vec<Vec<u8>> {
+    walk(resp)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(s, r)| *s == Section::Answer && r.rtype == TYPE_TXT)
+        .map(|(_, r)| {
+            let (mut p, end) = (r.rdata_pos, r.rdata_pos + r.rdlen);
+            let mut out = Vec::with_capacity(r.rdlen);
+            while p < end {
+                let n = resp[p] as usize;
+                out.extend_from_slice(&resp[(p + 1).min(end)..(p + 1 + n).min(end)]);
+                p += 1 + n;
+            }
+            out
+        })
+        .collect()
 }
 
 /// Largest UDP response the client accepts: its EDNS0 size, or 512 without EDNS.
@@ -246,6 +268,17 @@ mod tests {
     }
 
     #[test]
+    fn txt_strings_are_joined() {
+        let mut r = build_query(5, "x.test", TYPE_TXT);
+        r[2] |= 0x80;
+        r[7] = 1;
+        let rdata = [3, b'a', b'b', b'c', 2, b'd', b'e'];
+        r.extend_from_slice(&[0xC0, 0x0C, 0, 16, 0, 1, 0, 0, 0, 60, 0, rdata.len() as u8]);
+        r.extend_from_slice(&rdata);
+        assert_eq!(txt_records(&r), vec![b"abcde".to_vec()]);
+    }
+
+    #[test]
     fn errors_are_not_cached() {
         let q = build_query(1, "example.com", TYPE_A);
         assert_eq!(cache_ttl(&empty_reply(&q, 2, false)), None);
@@ -280,6 +313,7 @@ mod tests {
             let _ = parse_question(&junk);
             let _ = cache_ttl(&junk);
             let _ = udp_limit(&junk);
+            let _ = txt_records(&junk);
             let mut j = junk.clone();
             age_ttls(&mut j, 5);
             if len > 0 {

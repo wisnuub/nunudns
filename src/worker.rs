@@ -223,7 +223,7 @@ impl Worker {
     }
 
     fn probe_all(&self, mode: Mode) {
-        for (i, p) in PROVIDERS.iter().enumerate() {
+        for (i, p) in PROVIDERS.iter().enumerate().filter(|(_, p)| p.supports(mode)) {
             let (tx, repaint) = (self.events.clone(), self.repaint.clone());
             std::thread::spawn(move || {
                 let _ = tx.send(Event::Probe { provider: i, result: proxy::probe(p, mode) });

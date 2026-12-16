@@ -192,6 +192,9 @@ impl NunuApp {
             hwnd,
             hide_once_shown: start_in_tray && hwnd != 0,
         };
+        if !PROVIDERS[app.selected].supports(app.cfg.mode) {
+            app.cfg.mode = Mode::Doh;
+        }
         if app.cfg.connect_on_launch {
             app.connect();
         }
@@ -337,14 +340,42 @@ impl NunuApp {
         }
 
         ui.add_space(16.0);
+        section_title(ui, "PROTOCOL");
+        ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let width = (ui.available_width() - gap * 2.0) / 3.0;
+            for mode in Mode::ALL {
+                let active = self.cfg.mode == mode;
+                let label = if mode == Mode::Doh { "DoH" } else { mode.label() };
+                let button = egui::Button::new(RichText::new(label).size(13.5).color(if active { TEXT } else { MUTED }))
+                    .fill(if active { SELECTED } else { CARD })
+                    .stroke(Stroke::new(1.0_f32, if active { ACCENT } else { BORDER }))
+                    .corner_radius(10);
+                let response = ui.add_enabled_ui(!busy, |ui| ui.add_sized([width, 38.0], button)).inner;
+                if response.on_hover_text(mode.label()).clicked() && !active {
+                    self.set_mode(mode);
+                }
+            }
+        });
+        let hint = match self.cfg.mode {
+            Mode::Doh => "Encrypted over HTTPS, so your internet provider can't read, block or tamper with lookups.",
+            Mode::DnsCrypt => "Encrypted and signed by the DNS server. Offered by AdGuard and Quad9.",
+            Mode::Plain => "Not encrypted. Only changes which server answers, and some providers intercept it.",
+        };
+        ui.label(RichText::new(hint).size(12.0).color(DIM));
+
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
             section_title(ui, "DNS SERVER");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let testing = self.probes.iter().any(|p| matches!(p, Probe::Testing));
                 let test = egui::Button::new(RichText::new("Test speed").size(12.5).color(MUTED)).corner_radius(8);
                 if ui.add_enabled(!testing, test).clicked() {
-                    self.probes.iter_mut().for_each(|p| *p = Probe::Testing);
-                    self.send(Cmd::ProbeAll(self.cfg.mode));
+                    let mode = self.cfg.mode;
+                    for (probe, p) in self.probes.iter_mut().zip(PROVIDERS) {
+                        *probe = if p.supports(mode) { Probe::Testing } else { Probe::Untested };
+                    }
+                    self.send(Cmd::ProbeAll(mode));
                 }
             });
         });
@@ -352,21 +383,26 @@ impl NunuApp {
         let mut clicked = None;
         for (i, p) in PROVIDERS.iter().enumerate() {
             let selected = i == self.selected;
+            let usable = p.supports(self.cfg.mode);
             let frame = egui::Frame::new()
                 .fill(if selected { SELECTED } else { CARD })
                 .stroke(Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER }))
                 .corner_radius(10)
-                .inner_margin(Margin::symmetric(14, 9));
+                .inner_margin(Margin::symmetric(14, 9))
+                .multiply_with_opacity(if usable { 1.0 } else { 0.45 });
             let response = frame
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(RichText::new(p.name).size(14.5).color(TEXT).family(bold()));
-                            ui.label(RichText::new(p.description).size(12.0).color(MUTED));
+                            ui.label(RichText::new(p.name).size(14.5).color(if usable { TEXT } else { MUTED }).family(bold()));
+                            ui.label(RichText::new(p.description).size(12.0).color(if usable { MUTED } else { DIM }));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &self.probes[i] {
+                            _ if !usable => {
+                                ui.label(RichText::new("No DNSCrypt").size(12.0).color(DIM));
+                            }
                             Probe::Untested => {}
                             Probe::Testing => {
                                 ui.label(RichText::new("testing").size(12.0).color(DIM));
@@ -383,8 +419,9 @@ impl NunuApp {
                 })
                 .response
                 .interact(Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.clicked() && !selected && !busy {
+                .on_hover_cursor(if usable { egui::CursorIcon::PointingHand } else { egui::CursorIcon::NotAllowed });
+            let response = if usable { response } else { response.on_hover_text("Not available over DNSCrypt. Use DoH for this server.") };
+            if response.clicked() && usable && !selected && !busy {
                 clicked = Some(i);
             }
             ui.add_space(-2.0);
@@ -397,33 +434,21 @@ impl NunuApp {
                 self.connect();
             }
         }
+    }
 
-        ui.add_space(16.0);
-        section_title(ui, "PROTOCOL");
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 8.0) / 2.0;
-            for mode in [Mode::Doh, Mode::Plain] {
-                let active = self.cfg.mode == mode;
-                let button = egui::Button::new(RichText::new(mode.label()).size(13.5).color(if active { TEXT } else { MUTED }))
-                    .fill(if active { SELECTED } else { CARD })
-                    .stroke(Stroke::new(1.0_f32, if active { ACCENT } else { BORDER }))
-                    .corner_radius(10);
-                let clicked = ui.add_enabled_ui(!busy, |ui| ui.add_sized([width, 38.0], button)).inner.clicked();
-                if clicked && !active {
-                    self.cfg.mode = mode;
-                    self.cfg.save();
-                    self.probes.iter_mut().for_each(|p| *p = Probe::Untested);
-                    if self.is_on() {
-                        self.connect();
-                    }
-                }
-            }
-        });
-        let hint = match self.cfg.mode {
-            Mode::Doh => "Lookups are encrypted, so your internet provider can't read, block or tamper with them.",
-            Mode::Plain => "Not encrypted. Only changes which server answers, and some providers intercept it.",
-        };
-        ui.label(RichText::new(hint).size(12.0).color(DIM));
+    fn set_mode(&mut self, mode: Mode) {
+        self.cfg.mode = mode;
+        self.probes.iter_mut().for_each(|p| *p = Probe::Untested);
+        if !PROVIDERS[self.selected].supports(mode) {
+            let from = PROVIDERS[self.selected].name;
+            self.selected = PROVIDERS.iter().position(|p| p.supports(mode)).unwrap_or(0);
+            self.cfg.provider = PROVIDERS[self.selected].name.to_string();
+            self.notice = Some((format!("{from} doesn't offer {}, switched to {}.", mode.label(), self.cfg.provider), false));
+        }
+        self.cfg.save();
+        if self.is_on() {
+            self.connect();
+        }
     }
 
     fn activity(&mut self, ui: &mut egui::Ui) {
@@ -489,13 +514,7 @@ impl NunuApp {
             let toggle = ui.add_enabled(self.admin, egui::Checkbox::new(&mut autostart, "Start with Windows"));
             if toggle.changed() {
                 match install::set_autostart(autostart) {
-                    Ok(()) => {
-                        self.autostart = autostart;
-                        if autostart && !self.cfg.connect_on_launch {
-                            self.cfg.connect_on_launch = true;
-                            self.cfg.save();
-                        }
-                    }
+                    Ok(()) => self.autostart = autostart,
                     Err(e) => self.notice = Some((format!("Could not change startup setting: {e}"), true)),
                 }
             }
