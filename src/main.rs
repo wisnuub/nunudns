@@ -1,17 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
-mod dnscrypt;
-mod dnsmsg;
 mod install;
-mod providers;
-mod proxy;
 mod sysdns;
 mod tray;
 mod ui;
 mod worker;
 
 use eframe::egui;
+use nunudns_core::{providers, proxy};
 
 fn icon() -> egui::IconData {
     // 64x64 RGBA rendered from the same artwork as assets/nunudns.ico.

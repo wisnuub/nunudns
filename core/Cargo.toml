@@ -1,0 +1,17 @@
+[package]
+name = "nunudns-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "DNS proxy core shared by NunuDNS for Windows and Android"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+serde = { version = "1", features = ["derive"] }
+lru = "0.12"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crypto_box = { version = "0.9.1", features = ["chacha20", "getrandom"] }
+ed25519-dalek = "3.0.0"
+base64 = "0.23.1"

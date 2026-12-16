@@ -1,10 +1,20 @@
-[package]
-name = "nunudns"
-version = "2.0.0"
+[workspace]
+members = ["core", "android/native"]
+default-members = ["."]
+
+[workspace.package]
+version = "2.1.0"
 edition = "2021"
-description = "Free and open source encrypted DNS for Windows: DNSCrypt and DNS-over-HTTPS"
 license = "MIT"
 repository = "https://github.com/wisnuub/nunudns"
+
+[package]
+name = "nunudns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Free and open source encrypted DNS for Windows: DNSCrypt and DNS-over-HTTPS"
 keywords = ["dnscrypt", "windows", "dns-over-https", "dns", "privacy"]
 
 [[bin]]
@@ -12,19 +22,13 @@ name = "NunuDNS"
 path = "src/main.rs"
 
 [dependencies]
+nunudns-core = { path = "core" }
 eframe = "0.31"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-lru = "0.12"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 tray-icon = "0.28.0"
 raw-window-handle = "0.6"
-crypto_box = { version = "0.9.1", features = ["chacha20", "getrandom"] }
-ed25519-dalek = "3.0.0"
-base64 = "0.23.1"
 
 [build-dependencies]
 winresource = "0.1"

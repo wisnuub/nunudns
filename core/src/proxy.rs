@@ -32,7 +32,7 @@ impl Mode {
 // ---------------------------------------------------------------- upstream
 
 pub enum Upstream {
-    Doh { client: reqwest::Client, url: String },
+    Doh(Doh),
     DnsCrypt(crate::dnscrypt::Client),
     Plain { servers: Vec<SocketAddr> },
 }
@@ -51,29 +51,92 @@ fn host_of(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+/// DoH client that replaces its connection pool when the pooled connection has gone dead,
+/// which is what sleep, a Wi-Fi change or a switch to mobile data leaves behind.
+pub struct Doh {
+    url: String,
+    host: String,
+    addrs: Vec<SocketAddr>,
+    /// The client and how many times it has been replaced.
+    client: Mutex<(u64, reqwest::Client)>,
+}
+
+impl Doh {
+    fn new(p: &Provider) -> Result<Self, String> {
+        let host = host_of(p.doh).ok_or("invalid DoH URL")?.to_string();
+        let addrs = provider_addrs(p, 443);
+        let client = Mutex::new((0, Self::connect(&host, &addrs)?));
+        Ok(Self { url: p.doh.to_string(), host, addrs, client })
+    }
+
+    fn connect(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
+        reqwest::Client::builder()
+            .resolve_to_addrs(host, addrs)
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(120))
+            .no_proxy()
+            .user_agent(concat!("NunuDNS/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| e.to_string())
+    }
+
+    fn current(&self) -> (u64, reqwest::Client) {
+        self.client.lock().unwrap().clone()
+    }
+
+    /// A client newer than generation `failed`. Lookups that fail together share one.
+    fn renew(&self, failed: u64) -> Result<reqwest::Client, String> {
+        let mut c = self.client.lock().unwrap();
+        if c.0 == failed {
+            *c = (failed + 1, Self::connect(&self.host, &self.addrs)?);
+        }
+        Ok(c.1.clone())
+    }
+
+    async fn post(&self, client: &reqwest::Client, query: &[u8], timeout: Duration) -> Result<Vec<u8>, reqwest::Error> {
+        let resp = client
+            .post(&self.url)
+            .timeout(timeout)
+            .header("content-type", "application/dns-message")
+            .header("accept", "application/dns-message")
+            .body(query.to_vec())
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+
+    async fn resolve(&self, query: &[u8]) -> Result<Vec<u8>, String> {
+        let (generation, client) = self.current();
+        let body = match self.post(&client, query, Duration::from_millis(2500)).await {
+            Err(e) if e.status().is_none() => {
+                let client = self.renew(generation)?;
+                self.post(&client, query, Duration::from_secs(5)).await
+            }
+            r => r,
+        }
+        .map_err(short_err)?;
+        if body.len() < 12 {
+            return Err("malformed response".into());
+        }
+        Ok(body)
+    }
+}
+
 pub fn build_upstream(p: &Provider, mode: Mode) -> Result<Upstream, String> {
     match mode {
         Mode::Plain => Ok(Upstream::Plain { servers: provider_addrs(p, 53) }),
         Mode::DnsCrypt if p.dnscrypt.is_empty() => Err(format!("{} doesn't offer DNSCrypt", p.name)),
         Mode::DnsCrypt => Ok(Upstream::DnsCrypt(crate::dnscrypt::Client::new(p.dnscrypt)?)),
-        Mode::Doh => {
-            let host = host_of(p.doh).ok_or("invalid DoH URL")?;
-            let client = reqwest::Client::builder()
-                .resolve_to_addrs(host, &provider_addrs(p, 443))
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(5))
-                .pool_idle_timeout(Duration::from_secs(120))
-                .no_proxy()
-                .user_agent(concat!("NunuDNS/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .map_err(|e| e.to_string())?;
-            Ok(Upstream::Doh { client, url: p.doh.to_string() })
-        }
+        Mode::Doh => Ok(Upstream::Doh(Doh::new(p)?)),
     }
 }
 
 fn short_err(e: reqwest::Error) -> String {
-    if e.is_timeout() {
+    if let Some(status) = e.status() {
+        format!("HTTP {}", status.as_u16())
+    } else if e.is_timeout() {
         "timed out".into()
     } else if e.is_connect() {
         "could not connect".into()
@@ -85,24 +148,7 @@ fn short_err(e: reqwest::Error) -> String {
 impl Upstream {
     pub async fn resolve(&self, query: &[u8]) -> Result<Vec<u8>, String> {
         match self {
-            Upstream::Doh { client, url } => {
-                let resp = client
-                    .post(url)
-                    .header("content-type", "application/dns-message")
-                    .header("accept", "application/dns-message")
-                    .body(query.to_vec())
-                    .send()
-                    .await
-                    .map_err(short_err)?;
-                if !resp.status().is_success() {
-                    return Err(format!("HTTP {}", resp.status().as_u16()));
-                }
-                let body = resp.bytes().await.map_err(short_err)?;
-                if body.len() < 12 {
-                    return Err("malformed response".into());
-                }
-                Ok(body.to_vec())
-            }
+            Upstream::Doh(doh) => doh.resolve(query).await,
             Upstream::DnsCrypt(client) => client.resolve(query).await,
             Upstream::Plain { servers } => {
                 let mut last = String::from("no servers");
@@ -130,6 +176,12 @@ impl Upstream {
             rc => Err(format!("answered with error code {rc}")),
         }
     }
+
+    /// Latency once connected: the first lookup pays for the TLS handshake or certificate.
+    pub async fn check(&self) -> Result<u32, String> {
+        self.probe().await?;
+        self.probe().await
+    }
 }
 
 fn random_id() -> u16 {
@@ -141,7 +193,7 @@ fn random_id() -> u16 {
 
 /// Sends a UDP packet and returns the first reply `accept` recognises. The packet is sent
 /// again if nothing arrives within 600 ms, since a single lost datagram is common.
-pub(crate) async fn udp_request(server: SocketAddr, pkt: &[u8], accept: impl Fn(&[u8]) -> bool) -> Result<Vec<u8>, String> {
+pub async fn udp_request(server: SocketAddr, pkt: &[u8], accept: impl Fn(&[u8]) -> bool) -> Result<Vec<u8>, String> {
     let bind: SocketAddr = if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
     let sock = UdpSocket::bind(bind).await.map_err(|e| e.to_string())?;
     sock.send_to(pkt, server).await.map_err(|e| e.to_string())?;
@@ -161,12 +213,12 @@ pub(crate) async fn udp_request(server: SocketAddr, pkt: &[u8], accept: impl Fn(
     }
 }
 
-pub(crate) async fn udp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+pub async fn udp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
     let want = dnsmsg::id(query);
     udp_request(server, query, |r| r.len() >= 12 && dnsmsg::id(r) == want).await
 }
 
-pub(crate) async fn tcp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+pub async fn tcp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
     tokio::time::timeout(Duration::from_secs(4), async {
         let mut s = TcpStream::connect(server).await.map_err(|e| e.to_string())?;
         let mut out = (query.len() as u16).to_be_bytes().to_vec();
@@ -203,10 +255,7 @@ pub fn probe(p: &Provider, mode: Mode) -> Result<u32, String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    rt.block_on(async {
-        up.probe().await?; // first lookup pays for the TLS handshake
-        up.probe().await
-    })
+    rt.block_on(up.check())
 }
 
 // ---------------------------------------------------------------- shared state
@@ -303,48 +352,80 @@ impl Cache {
 
 // ---------------------------------------------------------------- server
 
-struct Ctx {
+/// Answers DNS queries from the cache or the current upstream. The Windows proxy feeds it from
+/// sockets, the Android VPN from its tunnel.
+pub struct Resolver {
     upstream: RwLock<Arc<Upstream>>,
     cache: Cache,
     shared: Arc<Shared>,
 }
 
-async fn answer(ctx: &Ctx, query: &[u8]) -> Vec<u8> {
-    let stats = &ctx.shared.stats;
-    stats.queries.fetch_add(1, Relaxed);
-    let Some(q) = dnsmsg::parse_question(query) else {
-        return dnsmsg::empty_reply(query, 1, false);
-    };
-    let (name, qtype) = (q.name.clone(), dnsmsg::type_name(q.qtype));
-
-    if let Some(mut r) = ctx.cache.get(&q) {
-        dnsmsg::set_id(&mut r, dnsmsg::id(query));
-        stats.cached.fetch_add(1, Relaxed);
-        ctx.shared.record(name, qtype, Outcome::Cached);
-        return r;
+impl Resolver {
+    pub fn new(upstream: Upstream, shared: Arc<Shared>) -> Arc<Self> {
+        Arc::new(Self { upstream: RwLock::new(Arc::new(upstream)), cache: Cache::new(10_000), shared })
     }
 
-    let upstream = ctx.upstream.read().unwrap().clone();
-    let start = Instant::now();
-    match upstream.resolve(query).await {
-        Ok(mut r) => {
-            let ms = start.elapsed().as_millis() as u32;
-            stats.upstream_ms.fetch_add(ms as u64, Relaxed);
-            stats.upstream_count.fetch_add(1, Relaxed);
-            dnsmsg::set_id(&mut r, dnsmsg::id(query));
-            ctx.cache.put(q, &r);
-            ctx.shared.record(name, qtype, Outcome::Resolved { ms, rcode: dnsmsg::rcode(&r) });
-            r
+    fn current(&self) -> Arc<Upstream> {
+        self.upstream.read().unwrap().clone()
+    }
+
+    pub fn swap(&self, up: Upstream) {
+        *self.upstream.write().unwrap() = Arc::new(up);
+        self.cache.clear();
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.clear();
+    }
+
+    /// Call when the device moves to another network: connections made on the old one are dead.
+    pub fn network_changed(&self) {
+        if let Upstream::Doh(doh) = &*self.current() {
+            let _ = doh.renew(doh.current().0);
         }
-        Err(e) => {
-            stats.errors.fetch_add(1, Relaxed);
-            ctx.shared.record(name, qtype, Outcome::Failed(e));
-            dnsmsg::empty_reply(query, 2, false)
+    }
+
+    pub async fn check_current(&self) -> Result<u32, String> {
+        self.current().check().await
+    }
+
+    pub async fn answer(&self, query: &[u8]) -> Vec<u8> {
+        let stats = &self.shared.stats;
+        stats.queries.fetch_add(1, Relaxed);
+        let Some(q) = dnsmsg::parse_question(query) else {
+            return dnsmsg::empty_reply(query, 1, false);
+        };
+        let (name, qtype) = (q.name.clone(), dnsmsg::type_name(q.qtype));
+
+        if let Some(mut r) = self.cache.get(&q) {
+            dnsmsg::set_id(&mut r, dnsmsg::id(query));
+            stats.cached.fetch_add(1, Relaxed);
+            self.shared.record(name, qtype, Outcome::Cached);
+            return r;
+        }
+
+        let upstream = self.current();
+        let start = Instant::now();
+        match upstream.resolve(query).await {
+            Ok(mut r) => {
+                let ms = start.elapsed().as_millis() as u32;
+                stats.upstream_ms.fetch_add(ms as u64, Relaxed);
+                stats.upstream_count.fetch_add(1, Relaxed);
+                dnsmsg::set_id(&mut r, dnsmsg::id(query));
+                self.cache.put(q, &r);
+                self.shared.record(name, qtype, Outcome::Resolved { ms, rcode: dnsmsg::rcode(&r) });
+                r
+            }
+            Err(e) => {
+                stats.errors.fetch_add(1, Relaxed);
+                self.shared.record(name, qtype, Outcome::Failed(e));
+                dnsmsg::empty_reply(query, 2, false)
+            }
         }
     }
 }
 
-async fn serve_udp(sock: Arc<UdpSocket>, ctx: Arc<Ctx>) {
+async fn serve_udp(sock: Arc<UdpSocket>, ctx: Arc<Resolver>) {
     let mut buf = vec![0u8; 4096];
     loop {
         // Windows reports ICMP "port unreachable" from earlier sends as a recv error; skip it.
@@ -358,7 +439,7 @@ async fn serve_udp(sock: Arc<UdpSocket>, ctx: Arc<Ctx>) {
         let query = buf[..n].to_vec();
         let (sock, ctx) = (sock.clone(), ctx.clone());
         tokio::spawn(async move {
-            let mut resp = answer(&ctx, &query).await;
+            let mut resp = ctx.answer(&query).await;
             if resp.len() > dnsmsg::udp_limit(&query) {
                 resp = dnsmsg::empty_reply(&query, dnsmsg::rcode(&resp), true);
             }
@@ -367,7 +448,7 @@ async fn serve_udp(sock: Arc<UdpSocket>, ctx: Arc<Ctx>) {
     }
 }
 
-async fn serve_tcp(listener: TcpListener, ctx: Arc<Ctx>) {
+async fn serve_tcp(listener: TcpListener, ctx: Arc<Resolver>) {
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -385,7 +466,7 @@ async fn serve_tcp(listener: TcpListener, ctx: Arc<Ctx>) {
                 if stream.read_exact(&mut query).await.is_err() {
                     break;
                 }
-                let resp = answer(&ctx, &query).await;
+                let resp = ctx.answer(&query).await;
                 let mut out = (resp.len() as u16).to_be_bytes().to_vec();
                 out.extend_from_slice(&resp);
                 if stream.write_all(&out).await.is_err() {
@@ -398,7 +479,7 @@ async fn serve_tcp(listener: TcpListener, ctx: Arc<Ctx>) {
 
 pub struct ProxyHandle {
     rt: tokio::runtime::Runtime,
-    ctx: Arc<Ctx>,
+    ctx: Arc<Resolver>,
     pub ipv6: bool,
 }
 
@@ -419,7 +500,7 @@ pub fn start(upstream: Upstream, shared: Arc<Shared>, port: u16) -> Result<Proxy
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let ctx = Arc::new(Ctx { upstream: RwLock::new(Arc::new(upstream)), cache: Cache::new(10_000), shared });
+    let ctx = Resolver::new(upstream, shared);
 
     let ipv6 = rt.block_on(async {
         let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -445,24 +526,19 @@ pub fn start(upstream: Upstream, shared: Arc<Shared>, port: u16) -> Result<Proxy
 
 impl ProxyHandle {
     pub fn check(&self, up: &Upstream) -> Result<u32, String> {
-        self.rt.block_on(async {
-            up.probe().await?;
-            up.probe().await
-        })
+        self.rt.block_on(up.check())
     }
 
     pub fn check_current(&self) -> Result<u32, String> {
-        let up = self.ctx.upstream.read().unwrap().clone();
-        self.check(&up)
+        self.rt.block_on(self.ctx.check_current())
     }
 
     pub fn swap(&self, up: Upstream) {
-        *self.ctx.upstream.write().unwrap() = Arc::new(up);
-        self.ctx.cache.clear();
+        self.ctx.swap(up);
     }
 
     pub fn clear_cache(&self) {
-        self.ctx.cache.clear();
+        self.ctx.clear_cache();
     }
 
     pub fn stop(self) {
@@ -495,6 +571,33 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn failed_lookups_share_one_new_client() {
+        let doh = Doh::new(&PROVIDERS[0]).unwrap();
+        doh.renew(0).unwrap();
+        doh.renew(0).unwrap();
+        assert_eq!(doh.current().0, 1);
+        doh.renew(1).unwrap();
+        assert_eq!(doh.current().0, 2);
+    }
+
+    /// A server that accepts the connection and then never speaks, like a NAT that forgot us.
+    #[test]
+    #[ignore = "network"]
+    fn dead_doh_connection_is_replaced() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut doh = Doh::new(&PROVIDERS[0]).unwrap();
+            let dead = Doh::connect(&doh.host, &[silent.local_addr().unwrap()]).unwrap();
+            doh.client = Mutex::new((0, dead));
+            let q = dnsmsg::build_query(5, "example.com", dnsmsg::TYPE_A);
+            let r = doh.resolve(&q).await.unwrap();
+            assert_eq!(dnsmsg::rcode(&r), 0);
+            assert_eq!(doh.current().0, 1);
+        });
     }
 
     #[test]
